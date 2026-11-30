@@ -51,6 +51,9 @@ class Publisher:
     participant_id: str
     path: str
     session_id: str
+    # When the hook authorized this session. The cap uses it to tell a stale
+    # offer from one that is still negotiating and may yet become the source.
+    recorded_at: float = 0.0
 
 
 # Keyed by SHA-256 of the ticket so raw secrets never sit in memory.
@@ -127,16 +130,64 @@ async def authorize_booth_publish(path: str, secret: str, session_id: str = "") 
     ticket = redeem_ticket(secret, path)
     if ticket is None or not still_entitled(ticket):
         return False
-    _remember(Publisher(ticket.booth_id, ticket.participant_id, ticket.path, session_id))
+    await _remember(
+        Publisher(ticket.booth_id, ticket.participant_id, ticket.path, session_id, time.monotonic())
+    )
     return True
 
 
-def _remember(publisher: Publisher) -> None:
+async def _remember(publisher: Publisher) -> None:
     sessions = _publishers.setdefault(publisher.booth_id, OrderedDict())
     sessions[publisher.session_id] = publisher
     sessions.move_to_end(publisher.session_id)
-    while len(sessions) > MAX_SESSIONS_PER_BOOTH:
-        sessions.popitem(last=False)
+    if len(sessions) > MAX_SESSIONS_PER_BOOTH:
+        await _prune_publishers(publisher.booth_id, publisher.path)
+
+
+async def _prune_publishers(booth_id: str, path: str) -> None:
+    """Bring *booth_id* back under the cap without dropping a session that may still publish.
+
+    Evicting the oldest record blindly can drop the live publisher's own record. A later
+    revocation would then find only the newer offers and leave the live audio running — the
+    bug #1285 is about. ``_end_unowned_source`` recovers from that afterwards, but only once
+    the path has no owning record left at all, so it is a fallback rather than a fix.
+
+    The live source and any offer still inside its publish window (``TICKET_TTL_SECS``, while
+    ICE gathers) are kept, and only older, non-live records are evicted, oldest first. If the
+    live publisher cannot be confirmed, or only live and in-window records remain, the cap is
+    left soft and logged rather than evicting blind.
+    """
+    from portal import program_ingest  # circular import, see _kick_session
+
+    try:
+        current = await program_ingest.media_path(path)
+    except (httpx.HTTPError, HTTPException, ValueError) as exc:
+        logger.warning(
+            "Could not confirm the live publisher while pruning booth %s (%s); keeping every record",
+            booth_id,
+            type(exc).__name__,
+        )
+        return
+    live_id = current.source.id if current is not None and current.source is not None else None
+    # The await above suspended us, so read the record again: a concurrent hook may have
+    # added or claimed sessions while the lookup was in flight.
+    sessions = _publishers.get(booth_id)
+    if sessions is None:
+        return
+    now = time.monotonic()
+    for session_id, publisher in list(sessions.items()):
+        if len(sessions) <= MAX_SESSIONS_PER_BOOTH:
+            return
+        if session_id == live_id:
+            continue
+        if now - publisher.recorded_at < TICKET_TTL_SECS:
+            continue
+        del sessions[session_id]
+    if len(sessions) > MAX_SESSIONS_PER_BOOTH:
+        logger.warning(
+            "Booth %s is over the publisher cap with only live or negotiating sessions; keeping them all",
+            booth_id,
+        )
 
 
 def take_departed_publishers(booth_id: str, state: dict) -> list[Publisher]:
@@ -178,15 +229,17 @@ async def end_publishers(publishers: list[Publisher], *, only_while_locked: bool
     is already gone counts as ended. A failed kick is recorded again, so the next
     removal in the booth, Stop or deletion retries it.
 
-    The path's current source is ended too when no remaining record owns it: the
-    per-booth cap can evict a live session after repeated failed retries.
+    The path's current source is ended too when no remaining record owns it: a
+    kick that keeps failing can still leave the path owned by nobody.
     """
     for publisher in publishers:
         try:
             await _kick_session(publisher.path, "webRTCSession", publisher.session_id)
         except (httpx.HTTPError, HTTPException, ValueError) as exc:
             logger.warning("Could not end the publisher of booth %s (%s)", publisher.booth_id, type(exc).__name__)
-            _remember(publisher)
+            # Re-recorded with its original timestamp, so a retry cannot keep
+            # extending the publish window that protects it from the cap.
+            await _remember(publisher)
     if publishers:
         await _end_unowned_source(publishers[0].booth_id, publishers[0].path, only_while_locked=only_while_locked)
 

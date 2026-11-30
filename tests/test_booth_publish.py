@@ -544,20 +544,50 @@ async def test_stalled_broadcast_does_not_hold_up_the_kick(media, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_live_session_evicted_by_failed_retries_is_still_ended(media, monkeypatch):
-    """Retries that fill the per-booth cap cannot leave the live session out of reach."""
+async def test_live_session_is_kept_when_retries_fill_the_cap(media, monkeypatch):
+    """Retries that fill the per-booth cap cannot leave the live session out of reach.
+
+    The cap used to evict oldest-first regardless of liveness, so the live session's
+    own record could be dropped and only `_end_unowned_source` recovered it. The cap
+    now keeps the live source, so the revocation ends it by its own record.
+    """
     client, (active, _), paths, kicks, _ = media
     monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 2)
     live = await go_live(client, active, paths)
     for _ in range(3):
         reply = await request_ticket(active)
         assert await publish(client, token=reply["ticket"], id=str(uuid4())) == 204
-    assert live not in booth_publish._publishers[BOOTH_ID]
+    assert live in booth_publish._publishers[BOOTH_ID]
 
     await release_participant(socket_session(active), immediate=True)
 
-    assert kicks[-1] == live
+    # Ended by its own record now, rather than recovered last by _end_unowned_source.
+    assert live in kicks
     assert PATH not in paths
+
+
+@pytest.mark.anyio
+async def test_an_old_non_live_offer_is_still_evicted_by_the_cap(media, monkeypatch):
+    """Keeping the live session must not turn the cap off for stale offers."""
+    from dataclasses import replace
+
+    client, (active, _), paths, _, _ = media
+    monkeypatch.setattr(booth_publish, "MAX_SESSIONS_PER_BOOTH", 2)
+    live = await go_live(client, active, paths)
+    for _ in range(3):
+        reply = await request_ticket(active)
+        assert await publish(client, token=reply["ticket"], id=str(uuid4())) == 204
+
+    # Age every record past its publish window, so none is still "negotiating".
+    sessions = booth_publish._publishers[BOOTH_ID]
+    aged = {sid: replace(p, recorded_at=p.recorded_at - 999.0) for sid, p in sessions.items()}
+    sessions.clear()
+    sessions.update(aged)
+
+    await booth_publish._prune_publishers(BOOTH_ID, PATH)
+
+    assert live in sessions, "the live source is never evicted"
+    assert len(sessions) <= booth_publish.MAX_SESSIONS_PER_BOOTH, "stale offers are still pruned"
 
 
 @pytest.mark.anyio
